@@ -35,7 +35,6 @@ from PIL import Image
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 from vllm.entrypoints.common.cli_args import make_arg_parser, resolve_default_chat_template_kwargs
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.launchers.app import build_app as build_openai_app
@@ -51,10 +50,8 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 # yapf conflicts with isort for this block
 # yapf: disable
 # yapf: enable
-from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.pooling.classify.serving import ServingClassification
 from vllm.entrypoints.pooling.embed.serving import ServingEmbedding as OpenAIServingEmbedding
 from vllm.entrypoints.pooling.pooling.serving import ServingPooling
@@ -214,6 +211,15 @@ from vllm_omni.entrypoints.openai.rollout_session import (
 )
 from vllm_omni.entrypoints.openai.serving_audio_generate import OmniOpenAIServingAudioGenerate
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.entrypoints.openai.serving_reasoning import (
+    OmniAnthropicServingMessages as AnthropicServingMessages,
+)
+from vllm_omni.entrypoints.openai.serving_reasoning import (
+    OmniOpenAIServingCompletion as OpenAIServingCompletion,
+)
+from vllm_omni.entrypoints.openai.serving_reasoning import (
+    OmniOpenAIServingResponses as OpenAIServingResponses,
+)
 from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
 from vllm_omni.entrypoints.openai.serving_run import ServingRun, run_endpoint_restrictions
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
@@ -441,15 +447,6 @@ async def omni_run_server_worker(
         from vllm.reasoning import ReasoningParserManager
 
         ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
-
-    # In vllm-omni's multi-process architecture, create_engine_config() runs
-    # in the subprocess (StageEngineCoreProc), not in the API server process.
-    # Propagate reasoning_parser from CLI args into structured_outputs_config
-    # here so that OmniOpenAIServingChat receives the correct value.
-    # (Upstream vLLM does this in EngineArgs.create_engine_config().)
-    if hasattr(args, "reasoning_parser") and args.reasoning_parser:
-        if not args.structured_outputs_config.reasoning_parser:
-            args.structured_outputs_config.reasoning_parser = args.reasoning_parser
 
     # Load logging config for uvicorn if specified
     log_config = get_uvicorn_log_config(args)
@@ -1077,6 +1074,14 @@ def _apply_renderer_chat_template_config(
             set_mm_request_policy(mm_request_policy)
 
 
+def _resolve_frontend_reasoning_parser(args: Namespace) -> str:
+    structured_outputs = getattr(args, "structured_outputs_config", None)
+    nested_parser = getattr(structured_outputs, "reasoning_parser", None)
+    if nested_parser:
+        return nested_parser
+    return getattr(args, "reasoning_parser", None) or ""
+
+
 def _init_chat_services(
     engine_client: EngineClient,
     state: State,
@@ -1097,7 +1102,7 @@ def _init_chat_services(
     # Pin CLI fields. getattr keeps test namespaces that predate these flags
     # on the same disabled defaults the upstream constructors use.
     tool_strict_level = getattr(args, "tool_strict_level", None)
-    reasoning_parser = args.structured_outputs_config.reasoning_parser
+    reasoning_parser = _resolve_frontend_reasoning_parser(args)
     # Upstream moved the startup chat-template settings onto the renderer's
     # ChatTemplateConfig (applied in init_app_state), so the renderers and the
     # serving constructors no longer take them.
@@ -1446,7 +1451,7 @@ async def omni_init_app_state(
             tool_parser=args.tool_call_parser,
             tool_strict_level=tool_strict_level,
             tool_server=tool_server,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
+            reasoning_parser=_resolve_frontend_reasoning_parser(args),
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_per_request_metrics=getattr(args, "enable_per_request_metrics", False),
@@ -1554,7 +1559,7 @@ async def omni_init_app_state(
             enable_auto_tools=args.enable_auto_tool_choice,
             tool_parser=args.tool_call_parser,
             tool_strict_level=tool_strict_level,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
+            reasoning_parser=_resolve_frontend_reasoning_parser(args),
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=getattr(args, "enable_log_outputs", False),

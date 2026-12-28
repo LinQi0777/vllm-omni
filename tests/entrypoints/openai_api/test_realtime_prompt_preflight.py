@@ -10,6 +10,7 @@ import io
 import json
 import threading
 import wave
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +23,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+from tests.entrypoints.openai_api import test_api_server_guards as harness
 from tests.helpers.serving_chat import build_serving_chat
 from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
@@ -36,6 +38,7 @@ from vllm_omni.entrypoints.openai.realtime.session import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+reasoning_app = harness.reasoning_app
 
 
 class _FakeRenderer:
@@ -3278,3 +3281,64 @@ async def test_response_cancel_during_stalled_closing_does_not_block_disconnect(
     assert not connection._connected
     assert connection._response_cancel_event.is_set()
     assert connection._response_task.done()
+
+
+@harness._parser_cases
+async def test_realtime_required_tool_reasoning(reasoning_app, mocker, frontend, stage, thinking, ended, mask):
+    from vllm_omni.entrypoints.openai import serving_chat
+
+    tools = dict(enable_auto_tool_choice=True, tool_call_parser="hermes")
+    app = await reasoning_app(frontend, stage, default_chat_template_kwargs={"enable_thinking": thinking}, **tools)
+    conn = OpenAIFullDuplexConnection(_FakeWebSocket(), app.engine_client, "m", app.openai_serving_chat)
+    extract = mocker.spy(serving_chat, "extract_prompt_token_ids")
+    generate = mocker.spy(conn.engine, "generate")
+    tool = dict(type="function", name="find_city", parameters=harness._CITY_SCHEMA)
+    response = conn._resolve_response(
+        types.RealtimeResponseCreateParams(output_modalities=["text"], tools=[tool], tool_choice="required")
+    )
+    response.watermarking = False
+    prompt = await conn._build_full_prompt(tools=response.tools, items=[_message_item("u1", "hello")])
+    active = ActiveResponse(response_id="resp_rt", request_id="req_rt")
+    conn.session.active_response = active
+    await conn._run_response_inner(active.response_id, response, conn.session, active, prompt)
+    assert generate.call_args.kwargs["watermarking"] is False
+    if frontend == stage:
+        extract.assert_called_once_with(prompt)
+        assert extract.spy_return is prompt["prompt_token_ids"]
+    else:
+        extract.assert_not_called()
+    core = conn.engine.engine.request_queue.sync_q.get_nowait().prompt
+    assert core.reasoning_ended is ended
+    assert core.reasoning_parser_kwargs["chat_template_kwargs"]["enable_thinking"] is thinking
+    assert harness._mask(app, core, "<tool_call>") == mask
+
+
+@pytest.mark.parametrize(
+    "stage,grammar,reads", [("", False, 0), ("deepseek_r1", False, 0), ("qwen3", True, 0), ("qwen3", False, 1)]
+)
+def test_reasoning_parser_avoids_prompt_copy(mocker, stage, grammar, reads):
+    from vllm.reasoning import ReasoningParserManager
+
+    from vllm_omni.entrypoints.openai.serving_reasoning import resolve_engine_reasoning_kwargs
+
+    tokens = mocker.MagicMock(spec=Sequence)
+    tokens.__len__.return_value = 131072
+    tokens.__iter__.side_effect = tokens.__getitem__.side_effect = AssertionError("unexpected token copy")
+    getter = mocker.Mock(return_value=tokens)
+    cls = ReasoningParserManager.get_reasoning_parser("qwen3")
+    parser = mocker.Mock(is_reasoning_end=mocker.Mock(return_value=True))
+    stages = [{"structured_outputs_config": {"reasoning_parser": stage}}]
+    out = resolve_engine_reasoning_kwargs(stages, 0, cls, parser, grammar, {}, get_prompt_token_ids=getter)
+    assert getter.call_count == reads
+    assert out.get("reasoning_ended") is (True if grammar or reads else None)
+    if reads:
+        assert parser.is_reasoning_end.call_args.args[0] is tokens
+
+
+def test_prompt_token_ids_preserve_sequences_but_reject_strings():
+    from vllm_omni.entrypoints.openai.serving_reasoning import extract_prompt_token_ids
+
+    tokens = range(131072)
+    assert extract_prompt_token_ids({"prompt_token_ids": tokens}) is tokens
+    for value in ("123", b"123", 123, None):
+        assert extract_prompt_token_ids({"prompt_token_ids": value}) is None

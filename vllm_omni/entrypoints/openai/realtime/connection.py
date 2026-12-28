@@ -1778,6 +1778,22 @@ class OpenAIFullDuplexConnection:
         opt_kwargs = self._build_generate_opt_kwargs(response)
         if active.submitted is not None:
             opt_kwargs["submitted"] = active.submitted
+        resolve_reasoning = getattr(self.chat_handler, "_resolve_engine_reasoning_kwargs", None)
+        if callable(resolve_reasoning):
+            raw_reasoning_parser = getattr(parser, "reasoning_parser", None)
+            frontend_reasoning_parser = (
+                raw_reasoning_parser if callable(getattr(raw_reasoning_parser, "is_reasoning_end", None)) else None
+            )
+            opt_kwargs.update(
+                resolve_reasoning(
+                    parser_request,
+                    frontend_reasoning_parser,
+                    None,
+                    engine_input,
+                    0,
+                    sampling_params_list,
+                )
+            )
         gen = self.engine.generate(
             prompt=engine_input,
             request_id=active.request_id,
